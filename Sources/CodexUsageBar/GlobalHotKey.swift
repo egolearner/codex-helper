@@ -44,17 +44,21 @@ struct HotKeyBinding: Codable, Equatable {
 }
 
 final class GlobalHotKey {
-    static let eventSignature: OSType = 0x55534252
+    private static let eventSignature: OSType = 0x55534252
+    private static var eventHandler: EventHandlerRef?
+    private static var nextID: UInt32 = 0
+    private static let registrations = NSMapTable<NSNumber, GlobalHotKey>.strongToWeakObjects()
+    private static var recordRegisteredKey: ((HotKeyBinding) -> Void)?
     private let defaults: UserDefaults
-    private let defaultsKey = "globalMenuHotKey"
-    private var eventHandler: EventHandlerRef?
+    private let defaultsKey: String
     private var hotKey: EventHotKeyRef?
     private var eventID: UInt32 = 0
     private var isConfiguring = false
     private(set) var binding: HotKeyBinding?
     var onPress: (() -> Void)?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaultsKey: String = "globalMenuHotKey", defaults: UserDefaults = .standard) {
+        self.defaultsKey = defaultsKey
         self.defaults = defaults
         if let data = defaults.data(forKey: defaultsKey) {
             binding = try? JSONDecoder().decode(HotKeyBinding.self, from: data)
@@ -63,13 +67,16 @@ final class GlobalHotKey {
 
     deinit {
         if let hotKey { UnregisterEventHotKey(hotKey) }
-        if let eventHandler { RemoveEventHandler(eventHandler) }
+        Self.registrations.removeObject(forKey: NSNumber(value: eventID))
     }
 
     var menuTitle: String {
-        guard let binding else { return "全局快捷键…" }
-        let state = hotKey == nil ? "（未生效）" : ""
-        return "全局快捷键…  \(binding.label)\(state)"
+        binding == nil ? "全局快捷键…" : "全局快捷键…  \(shortcutLabel)"
+    }
+
+    var shortcutLabel: String {
+        guard let binding else { return "录制快捷键…" }
+        return binding.label + (hotKey == nil ? "（未生效）" : "")
     }
 
     func restore() {
@@ -93,7 +100,7 @@ final class GlobalHotKey {
         defaults.removeObject(forKey: defaultsKey)
     }
 
-    func configure() {
+    func configure(title: String = "全局快捷键", action: String = "打开菜单") {
         guard !isConfiguring else { return }
         isConfiguring = true
         defer { isConfiguring = false }
@@ -101,8 +108,8 @@ final class GlobalHotKey {
         var feedback: String?
         while true {
             let alert = NSAlert()
-            alert.messageText = "全局快捷键"
-            alert.informativeText = feedback ?? "按下要用来打开菜单的组合键。请包含 ⌃、⌥ 或 ⌘，例如 ⌃⇧U。"
+            alert.messageText = title
+            alert.informativeText = feedback ?? "按下要用来\(action)的组合键。请包含 ⌃、⌥ 或 ⌘，例如 ⌃⇧U。"
             let saveButton = alert.addButton(withTitle: "保存")
             saveButton.isEnabled = false
             alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
@@ -113,16 +120,21 @@ final class GlobalHotKey {
             alert.accessoryView = label
             let window = alert.window
             var candidate: HotKeyBinding?
+            let record: (HotKeyBinding) -> Void = { key in
+                candidate = key
+                label.stringValue = "新快捷键  \(key.label)"
+                saveButton.isEnabled = true
+            }
+            Self.recordRegisteredKey = record
             let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 guard event.window === window, let key = HotKeyBinding(event: event) else { return event }
                 if !event.isARepeat {
-                    candidate = key
-                    label.stringValue = "新快捷键  \(key.label)"
-                    saveButton.isEnabled = true
+                    record(key)
                 }
                 return nil
             }
             let response = alert.runModal()
+            Self.recordRegisteredKey = nil
             if let monitor { NSEvent.removeMonitor(monitor) }
 
             switch response {
@@ -146,15 +158,16 @@ final class GlobalHotKey {
         if hotKey != nil, binding?.keyCode == candidate.keyCode, binding?.modifiers == candidate.modifiers {
             return noErr
         }
-        if eventHandler == nil {
+        if Self.eventHandler == nil {
             var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             let status = InstallEventHandler(
                 GetApplicationEventTarget(), Self.receive, 1, &type,
-                Unmanaged.passUnretained(self).toOpaque(), &eventHandler
+                nil, &Self.eventHandler
             )
             guard status == noErr else { return status }
         }
-        let nextID = eventID &+ 1
+        Self.nextID &+= 1
+        let nextID = Self.nextID
         let identifier = EventHotKeyID(signature: Self.eventSignature, id: nextID)
         var replacement: EventHotKeyRef?
         let status = RegisterEventHotKey(
@@ -164,21 +177,27 @@ final class GlobalHotKey {
         guard status == noErr else { return status }
         if let hotKey { UnregisterEventHotKey(hotKey) }
         hotKey = replacement
+        Self.registrations.removeObject(forKey: NSNumber(value: eventID))
+        Self.registrations.setObject(self, forKey: NSNumber(value: nextID))
         eventID = nextID
         return noErr
     }
 
-    private static let receive: EventHandlerUPP = { _, event, context in
-        guard let event, let context else { return OSStatus(eventNotHandledErr) }
+    private static let receive: EventHandlerUPP = { _, event, _ in
+        guard let event else { return OSStatus(eventNotHandledErr) }
         var identifier = EventHotKeyID()
         let status = GetEventParameter(
             event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
             nil, MemoryLayout<EventHotKeyID>.size, nil, &identifier
         )
-        let owner = Unmanaged<GlobalHotKey>.fromOpaque(context).takeUnretainedValue()
         guard status == noErr, identifier.signature == GlobalHotKey.eventSignature,
-              identifier.id == owner.eventID, owner.hotKey != nil
+              let owner = GlobalHotKey.registrations.object(forKey: NSNumber(value: identifier.id)),
+              owner.hotKey != nil, let binding = owner.binding
         else { return OSStatus(eventNotHandledErr) }
+        if let record = GlobalHotKey.recordRegisteredKey {
+            record(binding)
+            return noErr
+        }
         let pressedID = identifier.id
         DispatchQueue.main.async { [weak owner] in
             guard let owner, !owner.isConfiguring, owner.hotKey != nil, owner.eventID == pressedID else { return }

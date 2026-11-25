@@ -35,23 +35,14 @@ private struct UsageSnapshot {
 
 private enum CodexClientError: LocalizedError {
     case executableNotFound
-    case launchFailed(String)
-    case timedOut
     case invalidResponse
-    case server(String)
 
     var errorDescription: String? {
         switch self {
         case .executableNotFound:
             return "找不到 codex 可执行文件，请在菜单中手动选择"
-        case .launchFailed(let message):
-            return "无法启动 Codex：\(message)"
-        case .timedOut:
-            return "读取用量超时"
         case .invalidResponse:
             return "Codex 返回了无法识别的用量数据"
-        case .server(let message):
-            return "Codex 返回错误：\(message)"
         }
     }
 }
@@ -91,137 +82,28 @@ private final class CodexClient {
             throw CodexClientError.executableNotFound
         }
 
-        let process = Process()
-        let stdout = Pipe()
-        let stderr = Pipe()
-        let stdin = Pipe()
-        process.executableURL = executableURL
-        process.arguments = ["app-server", "--stdio"]
-        process.standardOutput = stdout
-        process.standardError = stderr
-        process.standardInput = stdin
-        process.environment = processEnvironment()
-
-        do {
-            try process.run()
-        } catch {
-            throw CodexClientError.launchFailed(error.localizedDescription)
-        }
-
-        let timeoutWork = DispatchWorkItem {
-            if process.isRunning {
-                process.terminate()
-            }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(
-            deadline: .now() + 15,
-            execute: timeoutWork
+        let connection = try AppServerConnection(
+            executable: executableURL, environment: processEnvironment(), sharedDaemon: false
         )
-
-        defer {
-            timeoutWork.cancel()
-            if process.isRunning {
-                process.terminate()
-            }
-        }
-
-        try writeMessage(
-            [
-                "id": 1,
-                "method": "initialize",
-                "params": [
-                    "clientInfo": [
-                        "name": "codex-usage-bar",
-                        "title": "Codex 用量",
-                        "version": "1.0.0"
-                    ],
-                    "capabilities": [
-                        "experimentalApi": false
-                    ]
-                ]
-            ],
-            to: stdin.fileHandleForWriting
-        )
-
-        _ = try readResponse(
-            id: 1,
-            from: stdout.fileHandleForReading,
-            process: process
-        )
-
-        try writeMessage(
-            ["method": "initialized"],
-            to: stdin.fileHandleForWriting
-        )
-        try writeMessage(
-            [
-                "id": 2,
-                "method": "account/rateLimits/read"
-            ],
-            to: stdin.fileHandleForWriting
-        )
-
-        let response = try readResponse(
-            id: 2,
-            from: stdout.fileHandleForReading,
-            process: process
-        )
-        return try parseUsage(response)
+        defer { connection.close() }
+        return try parseUsage(connection.request("account/rateLimits/read"))
     }
 
-    private func writeMessage(_ object: [String: Any], to handle: FileHandle) throws {
-        var data = try JSONSerialization.data(withJSONObject: object)
-        data.append(0x0A)
-        try handle.write(contentsOf: data)
-    }
-
-    private func readResponse(
-        id: Int,
-        from handle: FileHandle,
-        process: Process
-    ) throws -> [String: Any] {
-        var buffer = Data()
-
-        while process.isRunning {
-            let data = handle.availableData
-            if data.isEmpty {
-                break
-            }
-            buffer.append(data)
-
-            while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-                let line = buffer[..<newlineIndex]
-                buffer.removeSubrange(...newlineIndex)
-                guard !line.isEmpty,
-                      let object = try? JSONSerialization.jsonObject(with: Data(line)),
-                      let dictionary = object as? [String: Any]
-                else {
-                    continue
-                }
-
-                if let responseID = dictionary["id"] as? NSNumber,
-                   responseID.intValue == id {
-                    if let error = dictionary["error"] as? [String: Any] {
-                        let message = error["message"] as? String ?? "未知错误"
-                        throw CodexClientError.server(message)
-                    }
-                    return dictionary
-                }
-            }
-        }
-
-        throw CodexClientError.timedOut
+    func sessionConnection() throws -> AppServerConnection {
+        guard let executable = locateExecutable() else { throw CodexClientError.executableNotFound }
+        let environment = processEnvironment()
+        try AppServerConnection.startDaemon(executable: executable, environment: environment)
+        return try AppServerConnection(executable: executable, environment: environment, sharedDaemon: true)
     }
 
     private func parseUsage(_ response: [String: Any]) throws -> UsageSnapshot {
-        guard let result = response["result"] as? [String: Any],
-              let fallbackLimits = result["rateLimits"] as? [String: Any]
+        guard let fallbackLimits = response["rateLimits"] as? [String: Any]
         else {
             throw CodexClientError.invalidResponse
         }
 
         let selectedLimits: [String: Any]
-        if let buckets = result["rateLimitsByLimitId"] as? [String: Any],
+        if let buckets = response["rateLimitsByLimitId"] as? [String: Any],
            let codexBucket = buckets["codex"] as? [String: Any] {
             selectedLimits = codexBucket
         } else {
@@ -312,6 +194,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private let client = CodexClient()
     private let sessionMenu = SessionMenu()
     private let globalHotKey = GlobalHotKey()
+    private lazy var quickQueue = QuickSessionQueue { [client] job, checkpoint in
+        let connection = try client.sessionConnection()
+        defer { connection.close() }
+        try connection.submit(&job, checkpoint: checkpoint)
+    }
+    private lazy var quickWindows = QuickSessionWindows(enqueue: quickQueue.enqueue)
+    private let retryItem = NSMenuItem(title: "重试快速会话", action: nil, keyEquivalent: "")
+    private let queueErrorItem = NSMenuItem()
     private let intervalKey = "refreshIntervalSeconds"
     private let statusItem = NSStatusBar.system.statusItem(
         withLength: NSStatusItem.variableLength
@@ -343,6 +233,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             self.statusItem.button?.performClick(nil)
         }
         globalHotKey.restore()
+        quickWindows.hotKey.onPress = { [weak self] in self?.showQuickSession() }
+        quickWindows.hotKey.restore()
+        quickQueue.onFailures = { [weak self] jobs in self?.updateRetries(jobs) }
+        quickQueue.onStorageError = { [weak self] message in
+            self?.queueErrorItem.title = message
+            self?.queueErrorItem.isHidden = false
+        }
+        quickQueue.restore()
         hotKeyItem.title = globalHotKey.menuTitle
         scheduleTimer()
         refreshNow()
@@ -357,6 +255,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
 
         menu.addItem(.separator())
+        menu.addItem(withTitle: "快速新建会话…", action: #selector(showQuickSession), keyEquivalent: "").target = self
+        retryItem.isHidden = true
+        menu.addItem(retryItem)
+        queueErrorItem.isHidden = true
+        menu.addItem(queueErrorItem)
         let sessionEnd = NSMenuItem.separator()
         menu.addItem(sessionEnd)
         sessionMenu.attach(to: menu, before: sessionEnd)
@@ -384,6 +287,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         hotKeyItem.target = self
         menu.addItem(hotKeyItem)
+        menu.addItem(withTitle: "管理快速工作目录…", action: #selector(manageQuickDirectories), keyEquivalent: "").target = self
 
         let chooseCodexItem = NSMenuItem(
             title: "选择 codex 可执行文件…",
@@ -424,6 +328,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     @objc private func configureGlobalHotKey() {
         globalHotKey.configure()
         hotKeyItem.title = globalHotKey.menuTitle
+    }
+
+    @objc private func showQuickSession() { quickWindows.show() }
+    @objc private func manageQuickDirectories() { quickWindows.manage() }
+
+    private func updateRetries(_ jobs: [QuickSubmission]) {
+        let menu = NSMenu()
+        for job in jobs {
+            let folder = URL(fileURLWithPath: job.directory).lastPathComponent
+            let preview = job.prompt.split(whereSeparator: \.isNewline).first?.prefix(40) ?? ""
+            let item = menu.addItem(withTitle: "\(folder) · \(preview)", action: #selector(retryQuickSession(_:)), keyEquivalent: "")
+            item.target = self
+            item.toolTip = job.failure
+            item.representedObject = job.id
+        }
+        retryItem.submenu = menu
+        retryItem.isHidden = jobs.isEmpty
+    }
+
+    @objc private func retryQuickSession(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID { quickQueue.retry(id) }
     }
 
     @objc private func refreshNow() {
