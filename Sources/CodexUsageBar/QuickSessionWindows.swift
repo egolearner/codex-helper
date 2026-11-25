@@ -143,7 +143,28 @@ private final class QuickPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    private func handleCommand(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, isVisible, attachedSheet == nil,
+              event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else { return false }
+        if event.charactersIgnoringModifiers?.lowercased() == "v", let editor = firstResponder as? NSTextView,
+           editor.isEditable {
+            editor.paste(nil)
+            return true
+        }
+        if [36, 76].contains(event.keyCode), let composer, composer.composing,
+           (firstResponder as? NSTextInputClient)?.hasMarkedText() != true {
+            if !event.isARepeat { composer.submit() }
+            return true
+        }
+        return false
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        handleCommand(event) || super.performKeyEquivalent(with: event)
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if handleCommand(event) { return }
         if event.type == .keyDown, attachedSheet == nil, let composer,
            (firstResponder as? NSTextInputClient)?.hasMarkedText() != true {
             let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -153,8 +174,6 @@ private final class QuickPanel: NSPanel {
             case (126, []) where !composer.composing: composer.move(-1); return
             case (36, []), (76, []):
                 if !composer.composing, !composer.matches.isEmpty { composer.choose(); return }
-            case (36, .command), (76, .command):
-                if composer.composing { composer.submit(); return }
             default: break
             }
         }
@@ -162,12 +181,58 @@ private final class QuickPanel: NSPanel {
     }
 }
 
+private final class PromptTextView: NSTextView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, self.window === window else { return }
+            window.makeFirstResponder(self)
+        }
+    }
+}
+
+private struct PromptEditor: NSViewRepresentable {
+    @ObservedObject var composer: QuickComposer
+
+    func makeCoordinator() -> Coordinator { Coordinator(composer) }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        let composer: QuickComposer
+        init(_ composer: QuickComposer) { self.composer = composer }
+        func textDidChange(_ notification: Notification) {
+            guard let editor = notification.object as? NSTextView else { return }
+            composer.prompt = editor.string
+        }
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let editor = PromptTextView()
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.font = .systemFont(ofSize: NSFont.systemFontSize)
+        editor.textContainerInset = NSSize(width: 5, height: 6)
+        editor.isVerticallyResizable = true
+        editor.autoresizingMask = [.width]
+        editor.textContainer?.widthTracksTextView = true
+        editor.setAccessibilityLabel("首条消息")
+        editor.string = composer.prompt
+        editor.delegate = context.coordinator
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = editor
+        return scroll
+    }
+
+    func updateNSView(_ view: NSScrollView, context: Context) {}
+}
+
 private struct QuickComposerView: View {
     @ObservedObject var composer: QuickComposer
     @ObservedObject var directories: QuickDirectories
     let add: (@escaping (String) -> Void) -> Void
-    @FocusState private var focused: Field?
-    private enum Field { case search, prompt }
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -177,8 +242,7 @@ private struct QuickComposerView: View {
                         .accessibilityLabel("返回目录列表")
                     DirectoryRow(path: selected)
                 }
-                TextEditor(text: $composer.prompt).font(.body).focused($focused, equals: .prompt)
-                    .border(Color.secondary.opacity(0.3)).accessibilityLabel("首条消息")
+                PromptEditor(composer: composer).border(Color.secondary.opacity(0.3))
                 if let error = composer.error { Text(error).foregroundStyle(.red) }
                 HStack {
                     Text("↩ 换行").foregroundStyle(.secondary)
@@ -189,13 +253,14 @@ private struct QuickComposerView: View {
                 }
             } else {
                 TextField("搜索工作目录名称或路径", text: $composer.query)
-                    .focused($focused, equals: .search)
+                    .focused($searchFocused)
+                    .onAppear { searchFocused = true }
                     .onChange(of: composer.query) { _ in
                         if !composer.matches.contains(composer.selected ?? "") { composer.selected = composer.matches.first }
                     }
                 if directories.paths.isEmpty {
                     Spacer()
-                    Button("添加工作目录…") { add { composer.selected = $0; focused = .search } }
+                    Button("添加工作目录…") { add { composer.selected = $0; searchFocused = true } }
                         .frame(maxWidth: .infinity)
                     Spacer()
                 } else if composer.matches.isEmpty {
@@ -224,16 +289,15 @@ private struct QuickComposerView: View {
                 Text("↑ ↓ 选择目录     ↩ 继续     Esc 关闭").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(16)
-            .onAppear { focused = .search }
-            .onChange(of: composer.composing) { focused = $0 ? .prompt : .search }
     }
 }
 
-final class QuickSessionWindows {
+final class QuickSessionWindows: NSObject, NSWindowDelegate {
     let hotKey: GlobalHotKey
     private let directories: QuickDirectories
     private var manager: NSWindow?
     private var panel: QuickPanel?
+    private var previousApplication: NSRunningApplication?
     private let enqueue: (String, String) throws -> Void
 
     init(defaults: UserDefaults = .standard, enqueue: @escaping (String, String) throws -> Void) {
@@ -259,10 +323,15 @@ final class QuickSessionWindows {
     }
 
     func show() {
+        if let front = NSWorkspace.shared.frontmostApplication, front != .current {
+            previousApplication = front
+        }
+        NSApp.activate(ignoringOtherApps: true)
         if let panel, panel.isVisible { panel.makeKeyAndOrderFront(nil); return }
         let panel = QuickPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 290),
-                               styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
+                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         self.panel = panel
+        panel.delegate = self
         panel.title = "快速新建会话"
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -275,5 +344,11 @@ final class QuickSessionWindows {
         })
         panel.center()
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === panel else { return }
+        if NSApp.isActive { previousApplication?.activate(options: []) }
+        previousApplication = nil
     }
 }
