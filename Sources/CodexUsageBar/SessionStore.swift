@@ -76,6 +76,8 @@ struct SessionStore {
 
     let home: URL
 
+    init(home: URL) { self.home = home }
+
     init() {
         let environment = ProcessInfo.processInfo.environment
         if let path = environment["CODEX_HOME"], path.hasPrefix("/") {
@@ -90,7 +92,7 @@ struct SessionStore {
         try snapshot { _ in viewedIDs }
     }
 
-    func snapshot(resolveViews: (Set<SessionID>) -> [SessionID]) throws -> SessionSnapshot {
+    func snapshot(recentExecution: [SessionID: Date] = [:], resolveViews: (Set<SessionID>) -> [SessionID]) throws -> SessionSnapshot {
         let catalog = try SessionDatabase(url: home.appendingPathComponent("state_5.sqlite"))
         var local = [(entry: SessionEntry, updatedAt: Double)]()
         var pinnedIDs = [UUID]()
@@ -116,6 +118,14 @@ struct SessionStore {
         let entries = local + remote
         let byID = Dictionary(entries.map { ($0.entry.identity, $0.entry) }, uniquingKeysWith: { first, _ in first })
         let viewedIDs = resolveViews(Set(byID.keys))
+        // Desktop execution events carry a thread ID but may omit the host.
+        let identities = Dictionary(grouping: byID.keys, by: \.id)
+        let remoteRunning = recentExecution.sorted { $0.value > $1.value }.compactMap { key, _ -> SessionEntry? in
+            if key.hostID != nil { return key.isChatGPTHistory ? nil : byID[key] }
+            guard let matches = identities[key.id], matches.count == 1, let session = matches.first,
+                  session.hostID != nil, !session.isChatGPTHistory else { return nil }
+            return byID[session]
+        }
         let updated = entries.sorted { left, right in
             if left.updatedAt == right.updatedAt {
                 return left.entry.identity.storedKey < right.entry.identity.storedKey
@@ -125,11 +135,11 @@ struct SessionStore {
         return SessionSnapshot(
             pinned: pinned.compactMap { byID[SessionID(id: $0)] },
             unread: local.map(\.entry).filter { preferences?.unread?.contains($0.identity.id) == true },
-            running: local.map(\.entry).filter { running?.contains($0.identity.id) == true },
+            running: local.map(\.entry).filter { running?.contains($0.identity.id) == true } + remoteRunning,
             viewed: Array(viewedIDs.compactMap { byID[$0] }.prefix(Self.recentLimit)),
             updated: updated.prefix(Self.recentLimit).map(\.entry),
             unreadAvailable: preferences?.unread != nil,
-            runningAvailable: running != nil
+            runningAvailable: running != nil || !remoteRunning.isEmpty
         )
     }
 

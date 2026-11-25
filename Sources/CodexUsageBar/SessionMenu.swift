@@ -35,9 +35,12 @@ final class SessionMenu: NSObject {
         let legacy = (defaults.stringArray(forKey: legacyViewedKey) ?? []).compactMap(SessionID.init(storedKey:))
         let store = self.store
         let desktopHistory = self.desktopHistory
+        let desktopLaunch = NSRunningApplication.runningApplications(withBundleIdentifier: SessionOpener.desktopBundleID)
+            .compactMap(\.launchDate).max()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var observed = [SessionID: Date]()
-            let snapshot = try? store.snapshot { catalog in
+            let execution = desktopLaunch.map { desktopHistory.recentExecution(since: $0) } ?? [:]
+            let snapshot = try? store.snapshot(recentExecution: execution) { catalog in
                 observed = desktopHistory.latestViews(catalog: catalog)
                 let ordered = Self.newestFirst(known.merging(observed, uniquingKeysWith: max))
                 return ordered + legacy.filter { !ordered.contains($0) }
@@ -105,7 +108,13 @@ final class SessionMenu: NSObject {
         guard !entries.isEmpty else { return [] }
         let heading = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         heading.isEnabled = false
-        return [heading] + entries.map(sessionItem)
+        return [heading] + entries.map { entry in
+            let item = sessionItem(entry)
+            if title == "运行中", entry.identity.hostID != nil {
+                item.toolTip = (item.toolTip ?? entry.title) + "\n桌面端在最近两分钟观察到了远程执行活动。"
+            }
+            return item
+        }
     }
 
     private func submenu(
