@@ -21,12 +21,17 @@ import Foundation
         let queue = cli.map { executable in
             QuickSessionQueue(storage: storage, delays: []) { job, checkpoint in
                 do {
-                    try AppServerConnection.startDaemon(executable: executable, environment: environment)
-                    let connection = try AppServerConnection(executable: executable, environment: environment, sharedDaemon: true)
-                    defer { connection.close() }
-                    try connection.submit(&job, checkpoint: checkpoint)
+                    try DesktopQuickSession.deliver(&job, executable: executable, environment: environment) { saved in
+                        try checkpoint(saved)
+                        if saved.desktopDelivery == .prepared, saved.lastSend == nil, let id = saved.threadID {
+                            print("Prepared desktop thread \(id)")
+                            fflush(stdout)
+                        }
+                    }
                     guard let id = job.threadID else { throw SubmissionError("Missing thread ID") }
                     DispatchQueue.main.async { delivered = .success(id) }
+                } catch let pending as AwaitingDesktopPickup {
+                    throw pending
                 } catch {
                     DispatchQueue.main.async { delivered = .failure(error) }
                     throw error
@@ -36,6 +41,10 @@ import Foundation
         queue?.restore()
         let windows = QuickSessionWindows(defaults: defaults) { directory, message in
             try queue?.enqueue(directory: directory, prompt: message)
+            if cli != nil {
+                print("Submitted at \(Date().timeIntervalSince1970)")
+                fflush(stdout)
+            }
             submissions.append((directory, message))
         }
         windows.show()
@@ -52,11 +61,6 @@ import Foundation
             app.sendEvent(event)
             settle()
         }
-        key(125, "\u{f701}")
-        key(36, "\r")
-        guard let editor = panel.firstResponder as? NSTextView, editor.isFieldEditor == false else {
-            throw SubmissionError("Return did not focus the task editor")
-        }
         let clipboard = NSPasteboard.general
         let previous = (clipboard.pasteboardItems ?? []).map { item in
             let copy = NSPasteboardItem()
@@ -65,26 +69,61 @@ import Foundation
             }
             return copy
         }
-        clipboard.clearContents()
-        let firstLine = "快速会话输入验证。只回复 OK，无需使用工具。"
-        clipboard.setString(firstLine, forType: .string)
-        let change = clipboard.changeCount
+        var change = clipboard.changeCount
         defer {
             if clipboard.changeCount == change {
                 clipboard.clearContents()
                 if !previous.isEmpty { clipboard.writeObjects(previous) }
             }
         }
+        func checkEditing(_ editor: NSTextView, text: String) throws {
+            editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            key(0, "a", .command)
+            guard editor.selectedRange() == NSRange(location: 0, length: text.utf16.count) else {
+                throw SubmissionError("Command-A did not select the entire field")
+            }
+            key(8, "c", .command)
+            change = clipboard.changeCount
+            guard clipboard.string(forType: .string) == text, editor.string == text else {
+                throw SubmissionError("Command-C did not copy the selection")
+            }
+            key(7, "x", .command)
+            change = clipboard.changeCount
+            guard editor.string.isEmpty else { throw SubmissionError("Command-X did not cut the selection") }
+            key(6, "z", .command)
+            guard editor.string == text else { throw SubmissionError("Command-Z did not undo the cut") }
+            key(6, "Z", [.command, .shift])
+            guard editor.string.isEmpty else { throw SubmissionError("Command-Shift-Z did not redo the cut") }
+        }
+        guard let search = panel.firstResponder as? NSTextView else { throw SubmissionError("Search is not focused") }
+        try checkEditing(search, text: "Sources")
+        key(125, "\u{f701}")
+        key(36, "\r")
+        guard let editor = panel.firstResponder as? NSTextView, editor.isFieldEditor == false else {
+            throw SubmissionError("Return did not focus the task editor")
+        }
+        try checkEditing(editor, text: "编辑测试\n第二行")
+        key(36, "\r")
+        guard panel.isVisible, submissions.isEmpty, editor.string.isEmpty else {
+            throw SubmissionError("Return should leave an empty prompt open")
+        }
+        clipboard.clearContents()
+        let firstLine = "快速会话输入验证。只回复 OK，无需使用工具。"
+        clipboard.setString(firstLine, forType: .string)
+        change = clipboard.changeCount
         key(9, "v", .command)
         guard editor.string == firstLine else { throw SubmissionError("Command-V did not paste in the focused editor") }
-        key(36, "\r")
-        editor.insertText("第二行", replacementRange: NSRange(location: NSNotFound, length: 0))
         key(36, "\r", .command)
+        guard panel.isVisible, submissions.isEmpty, editor.string == firstLine + "\n" else {
+            throw SubmissionError("Command-Return did not insert a newline")
+        }
+        editor.insertText("第二行", replacementRange: NSRange(location: NSNotFound, length: 0))
+        key(36, "\r")
         guard !panel.isVisible, submissions.count == 1, submissions[0].0 == selected,
               submissions[0].1 == firstLine + "\n第二行", defaults.string(forKey: "lastQuickDirectory") == selected else {
             throw SubmissionError("Keyboard submission did not close and save the expected task")
         }
-        print("Directory selection, editor focus, Command-V, multiline input and Command-Return passed")
+        print("Search and prompt editing shortcuts, focus, multiline paste and submission passed")
         guard let cli else { return }
         let deadline = Date(timeIntervalSinceNow: 120)
         while delivered == nil && Date() < deadline { settle() }
@@ -95,18 +134,21 @@ import Foundation
             let connection = try AppServerConnection(executable: cli, environment: environment, sharedDaemon: true)
             defer { connection.close() }
             let list = try connection.request("thread/turns/list", ["threadId": id, "itemsView": "full"])
-            if let turn = (list["data"] as? [[String: Any]])?.first {
+            if let turns = list["data"] as? [[String: Any]], let turn = turns.first {
                 switch turn["status"] as? String {
                 case "completed":
                     let items = turn["items"] as? [[String: Any]] ?? []
                     let inputs = items.filter { $0["type"] as? String == "userMessage" }
                     let content = inputs.first?["content"] as? [[String: Any]]
-                    guard inputs.count == 1, content?.first?["text"] as? String == submissions[0].1 else {
+                    guard turns.count == 1, inputs.count == 1, content?.first?["text"] as? String == submissions[0].1 else {
                         throw SubmissionError("Unexpected first user message")
                     }
                     print("Confirmed a completed first turn with the exact pasted message")
                     return
-                case "failed", "interrupted": throw SubmissionError("First turn failed or was interrupted")
+                case "failed": throw SubmissionError("First turn failed")
+                // A different server can report an unfinished desktop-owned turn as interrupted while replaying it.
+                case "interrupted" where (turn["completedAt"] as? Int) != nil:
+                    throw SubmissionError("First turn was interrupted")
                 default: break
                 }
             }

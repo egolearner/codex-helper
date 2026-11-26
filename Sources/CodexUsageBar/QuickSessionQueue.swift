@@ -1,15 +1,19 @@
 import Foundation
 
 struct QuickSubmission: Codable {
+    enum DesktopDelivery: String, Codable { case prepared, queued, wakeRequested }
     let id: UUID
     let directory: String
     let prompt: String
     var threadID: String?
     var lastSend: Date?
+    var desktopDelivery: DesktopDelivery?
     var attempts = 0
     var retryAt: Date?
     var failure: String?
 }
+
+struct AwaitingDesktopPickup: Error {}
 
 extension AppServerConnection {
     func submit(_ job: inout QuickSubmission, checkpoint: (QuickSubmission) throws -> Void) throws {
@@ -48,7 +52,7 @@ extension AppServerConnection {
         }
     }
 
-    private func alreadyReceived(_ job: QuickSubmission, threadID: String) throws -> Bool {
+    func alreadyReceived(_ job: QuickSubmission, threadID: String) throws -> Bool {
         var params: [String: Any] = ["threadId": threadID, "sortDirection": "asc", "itemsView": "full", "limit": 4]
         var hasTurns = false
         repeat {
@@ -156,6 +160,10 @@ final class QuickSessionQueue {
             }
             try deliver(&job, save)
             try FileManager.default.removeItem(at: url(job))
+        } catch is AwaitingDesktopPickup {
+            job.retryAt = Date().addingTimeInterval(5)
+            do { try save(job) } catch { reportStorageError(error) }
+            schedule(job)
         } catch {
             job.attempts += 1
             if job.attempts <= delays.count {

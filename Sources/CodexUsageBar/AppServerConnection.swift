@@ -3,7 +3,11 @@ import Foundation
 
 struct SubmissionError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let rpcCode: Int?
+    init(_ message: String, rpcCode: Int? = nil) {
+        self.message = message
+        self.rpcCode = rpcCode
+    }
     var errorDescription: String? { message }
 }
 
@@ -32,7 +36,7 @@ final class AppServerConnection {
             try transport.handshake()
             _ = try request("initialize", [
                 "clientInfo": ["name": "codex-usage-bar", "title": "Codex 用量", "version": "1.0.0"],
-                "capabilities": ["experimentalApi": false]
+                "capabilities": ["experimentalApi": sharedDaemon]
             ])
             try write(["method": "initialized"])
         } catch {
@@ -83,7 +87,7 @@ final class AppServerConnection {
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             guard object?["method"] == nil, object?["id"] as? Int == nextID else { continue }
             if let error = object?["error"] as? [String: Any] {
-                throw SubmissionError(error["message"] as? String ?? "后台请求失败（\(method)）")
+                throw SubmissionError(error["message"] as? String ?? "后台请求失败（\(method)）", rpcCode: error["code"] as? Int)
             }
             guard let result = object?["result"] as? [String: Any] else {
                 throw SubmissionError("后台响应缺少结果（\(method)）")

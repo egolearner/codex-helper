@@ -89,11 +89,9 @@ private final class CodexClient {
         return try parseUsage(connection.request("account/rateLimits/read"))
     }
 
-    func sessionConnection() throws -> AppServerConnection {
+    func deliver(_ job: inout QuickSubmission, checkpoint: (QuickSubmission) throws -> Void) throws {
         guard let executable = locateExecutable() else { throw CodexClientError.executableNotFound }
-        let environment = processEnvironment()
-        try AppServerConnection.startDaemon(executable: executable, environment: environment)
-        return try AppServerConnection(executable: executable, environment: environment, sharedDaemon: true)
+        try DesktopQuickSession.deliver(&job, executable: executable, environment: processEnvironment(), checkpoint: checkpoint)
     }
 
     private func parseUsage(_ response: [String: Any]) throws -> UsageSnapshot {
@@ -194,11 +192,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private let client = CodexClient()
     private let sessionMenu = SessionMenu()
     private let globalHotKey = GlobalHotKey()
-    private lazy var quickQueue = QuickSessionQueue { [client] job, checkpoint in
-        let connection = try client.sessionConnection()
-        defer { connection.close() }
-        try connection.submit(&job, checkpoint: checkpoint)
-    }
+    private lazy var quickQueue = QuickSessionQueue(deliver: client.deliver)
     private lazy var quickWindows = QuickSessionWindows(enqueue: quickQueue.enqueue)
     private let retryItem = NSMenuItem(title: "重试快速会话", action: nil, keyEquivalent: "")
     private let queueErrorItem = NSMenuItem()

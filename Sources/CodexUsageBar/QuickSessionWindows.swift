@@ -144,19 +144,32 @@ private final class QuickPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     private func handleCommand(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, isVisible, attachedSheet == nil,
-              event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command else { return false }
-        if event.charactersIgnoringModifiers?.lowercased() == "v", let editor = firstResponder as? NSTextView,
-           editor.isEditable {
-            editor.paste(nil)
-            return true
+        guard event.type == .keyDown, isVisible, attachedSheet == nil else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if [36, 76].contains(event.keyCode), let editor = firstResponder as? PromptTextView,
+           let composer, composer.composing, !editor.hasMarkedText() {
+            if modifiers.isEmpty {
+                if !event.isARepeat { composer.submit() }
+                return true
+            }
+            if modifiers == .command {
+                editor.insertNewline(nil)
+                return true
+            }
         }
-        if [36, 76].contains(event.keyCode), let composer, composer.composing,
-           (firstResponder as? NSTextInputClient)?.hasMarkedText() != true {
-            if !event.isARepeat { composer.submit() }
-            return true
+        guard let editor = firstResponder as? NSTextView else { return false }
+        switch (modifiers, event.charactersIgnoringModifiers?.lowercased()) {
+        case (.command, "a"): editor.selectAll(nil)
+        case (.command, "c"): editor.copy(nil)
+        case (.command, "x") where editor.isEditable: editor.cut(nil)
+        case (.command, "v") where editor.isEditable: editor.paste(nil)
+        case (.command, "z") where editor.isEditable:
+            if let undo = editor.undoManager, undo.canUndo { undo.undo() }
+        case ([.command, .shift], "z") where editor.isEditable:
+            if let undo = editor.undoManager, undo.canRedo { undo.redo() }
+        default: return false
         }
-        return false
+        return true
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -245,9 +258,9 @@ private struct QuickComposerView: View {
                 PromptEditor(composer: composer).border(Color.secondary.opacity(0.3))
                 if let error = composer.error { Text(error).foregroundStyle(.red) }
                 HStack {
-                    Text("↩ 换行").foregroundStyle(.secondary)
+                    Text("⌘↩ 换行").foregroundStyle(.secondary)
                     Spacer()
-                    Button("创建会话  ⌘↩") { composer.submit() }
+                    Button("创建会话  ↩") { composer.submit() }
                         .buttonStyle(.borderedProminent)
                         .disabled(composer.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
