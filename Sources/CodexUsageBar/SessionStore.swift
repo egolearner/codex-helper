@@ -144,6 +144,25 @@ struct SessionStore {
     }
 
     private func desktopState() -> [String: Any] {
+        let databaseURL = home.appendingPathComponent(".codex-global-state.sqlite")
+        if FileManager.default.fileExists(atPath: databaseURL.path) {
+            // After migration the JSON file is a stale snapshot, even when a setting is removed.
+            do {
+                let database = try SessionDatabase(url: databaseURL)
+                var state = [String: Any]()
+                try database.query("""
+                    SELECT key, value FROM settings
+                    WHERE scope = 'global' AND key IN (
+                        'electron-thread-read-state-v1', 'pinned-thread-ids', 'codex-managed-remote-connections'
+                    )
+                    """) { row in
+                        state[row.text(0)] = try? JSONSerialization.jsonObject(with: Data(row.text(1).utf8))
+                    }
+                return state
+            } catch {
+                return [:]
+            }
+        }
         let url = home.appendingPathComponent(".codex-global-state.json")
         guard let data = try? Data(contentsOf: url) else { return [:] }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
