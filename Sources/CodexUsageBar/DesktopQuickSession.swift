@@ -7,40 +7,53 @@ enum DesktopQuickSession {
         try AppServerConnection.startDaemon(executable: executable, environment: environment)
         let server = try AppServerConnection(executable: executable, environment: environment, sharedDaemon: true)
         defer { server.close() }
-        guard job.desktopDelivery != nil || (isRunning && job.threadID == nil) else {
+        try deliver(&job, server: server, desktopRunning: isRunning, creator: {
+            try AppServerConnection(executable: executable, environment: environment, sharedDaemon: false,
+                                    experimentalAPI: true)
+        }, wake: wake, checkpoint: checkpoint)
+    }
+
+    static func deliver(_ job: inout QuickSubmission, server: AppServerConnection, desktopRunning: Bool,
+                        creator: () throws -> AppServerConnection, wake: (String) throws -> Bool,
+                        checkpoint: (QuickSubmission) throws -> Void) throws {
+        guard job.desktopDelivery != nil || (desktopRunning && job.lastSend == nil) else {
             try server.submit(&job, checkpoint: checkpoint)
             return
         }
 
-        if job.threadID == nil {
+        if job.lastSend == nil {
             // Release the writer before queueing so the desktop can run the first turn.
-            let creator = try AppServerConnection(executable: executable, environment: environment, sharedDaemon: false)
-            defer { creator.close() }
-            let response = try creator.request("thread/start", ["cwd": job.directory, "threadSource": "user", "ephemeral": false])
+            let writer = try creator()
+            defer { writer.close(waitForExit: true) }
+            let response: [String: Any]
+            if let id = job.threadID {
+                response = try writer.request("thread/resume", ["threadId": id, "cwd": job.directory, "excludeTurns": true])
+            } else {
+                response = try writer.request("thread/start", ["cwd": job.directory, "threadSource": "user", "ephemeral": false])
+            }
             guard let thread = response["thread"] as? [String: Any], let id = thread["id"] as? String else {
                 throw SubmissionError("后台未返回会话 ID")
             }
-            // Naming materializes an empty thread without adding a synthetic conversation item.
-            let firstLine = job.prompt.split(whereSeparator: \.isNewline)
-                .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
-            let title = String(firstLine.trimmingCharacters(in: .whitespaces).prefix(80))
-            _ = try creator.request("thread/name/set", ["threadId": id, "name": title])
-            job.threadID = id
+            if job.threadID == nil {
+                // Naming materializes an empty thread without adding a synthetic conversation item.
+                let firstLine = job.prompt.split(whereSeparator: \.isNewline)
+                    .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+                let title = String(firstLine.trimmingCharacters(in: .whitespaces).prefix(80))
+                _ = try writer.request("thread/name/set", ["threadId": id, "name": title])
+                job.threadID = id
+                job.desktopDelivery = .prepared
+                try checkpoint(job)
+            }
+            // Only a materialized thread persists the settings for its next writer.
+            var settings = try writer.quickModelSettings(in: job.directory)
+            settings["threadId"] = id
+            _ = try writer.request("thread/settings/update", settings)
             job.desktopDelivery = .prepared
-            try checkpoint(job)
         }
         guard let id = job.threadID, UUID(uuidString: id) != nil else { throw SubmissionError("无效的会话 ID") }
         let clientID = job.id.uuidString.lowercased()
-        let queued: Bool
-        do {
-            queued = try containsQueuedMessage(clientID, threadID: id, server: server)
-        } catch let error as SubmissionError where error.rpcCode == -32601 && job.desktopDelivery == .prepared && job.lastSend == nil {
-            job.desktopDelivery = nil
-            try checkpoint(job)
-            try server.submit(&job, checkpoint: checkpoint)
-            return
-        }
-        if !queued {
+        // Reconcile the durable queue before resending after a disconnect.
+        if try !containsQueuedMessage(clientID, threadID: id, server: server) {
             if let sent = job.lastSend {
                 if try server.alreadyReceived(job, threadID: id) { return }
                 guard job.desktopDelivery == .prepared, Date().timeIntervalSince(sent) >= 5 else {
@@ -61,12 +74,14 @@ enum DesktopQuickSession {
             job.desktopDelivery = .queued
             try checkpoint(job)
         }
-        if isRunning, job.desktopDelivery == .queued, try wake(id) {
+        if desktopRunning {
+            guard try wake(id) else { throw SubmissionError("无法唤醒桌面端接收首条消息") }
+            if job.desktopDelivery == .wakeRequested { throw SubmissionError("正在等待桌面端接收首条消息") }
             job.desktopDelivery = .wakeRequested
             try checkpoint(job)
             throw AwaitingDesktopPickup()
         }
-        // If the desktop quit or did not pick up the queue, resume the same saved input.
+        // If the desktop quit, let the daemon resume the same saved input.
         _ = try server.request("thread/resume", ["threadId": id, "excludeTurns": true])
     }
 

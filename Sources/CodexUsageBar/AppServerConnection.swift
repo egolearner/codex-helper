@@ -20,7 +20,7 @@ final class AppServerConnection {
     private var nextID = 0
     private let timeout: DispatchWorkItem
 
-    init(executable: URL, environment: [String: String], sharedDaemon: Bool) throws {
+    init(executable: URL, environment: [String: String], sharedDaemon: Bool, experimentalAPI: Bool = false) throws {
         process.executableURL = executable
         process.environment = environment
         process.arguments = ["app-server", sharedDaemon ? "proxy" : "--stdio"]
@@ -36,7 +36,7 @@ final class AppServerConnection {
             try transport.handshake()
             _ = try request("initialize", [
                 "clientInfo": ["name": "codex-usage-bar", "title": "Codex 用量", "version": "1.0.0"],
-                "capabilities": ["experimentalApi": sharedDaemon]
+                "capabilities": ["experimentalApi": sharedDaemon || experimentalAPI]
             ])
             try write(["method": "initialized"])
         } catch {
@@ -68,10 +68,11 @@ final class AppServerConnection {
         return item
     }
 
-    func close() {
+    func close(waitForExit: Bool = false) {
         timeout.cancel()
         try? input.fileHandleForWriting.close()
         if process.isRunning { process.terminate() }
+        if waitForExit { process.waitUntilExit() }
     }
 
     private func write(_ message: [String: Any]) throws {

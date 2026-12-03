@@ -16,6 +16,17 @@ struct QuickSubmission: Codable {
 struct AwaitingDesktopPickup: Error {}
 
 extension AppServerConnection {
+    func quickModelSettings(in directory: String) throws -> [String: Any] {
+        let result = try request("config/read", ["cwd": directory])
+        guard let config = result["config"] as? [String: Any] else {
+            throw SubmissionError("无法读取工作目录的有效配置")
+        }
+        var settings: [String: Any] = [:]
+        if let model = config["model"] as? String { settings["model"] = model }
+        if let effort = config["model_reasoning_effort"] as? String { settings["effort"] = effort }
+        return settings
+    }
+
     func submit(_ job: inout QuickSubmission, checkpoint: (QuickSubmission) throws -> Void) throws {
         let threadID: String
         if let existing = job.threadID {
@@ -43,10 +54,12 @@ extension AppServerConnection {
         }
         job.lastSend = Date()
         try checkpoint(job)
-        let result = try request("turn/start", [
-            "threadId": threadID, "clientUserMessageId": job.id.uuidString.lowercased(),
-            "input": [["type": "text", "text": job.prompt, "text_elements": []]]
-        ])
+        // A resumed empty thread can lose the settings resolved at creation.
+        var params = try quickModelSettings(in: job.directory)
+        params["threadId"] = threadID
+        params["clientUserMessageId"] = job.id.uuidString.lowercased()
+        params["input"] = [["type": "text", "text": job.prompt, "text_elements": []]]
+        let result = try request("turn/start", params)
         guard let turn = result["turn"] as? [String: Any], turn["id"] is String else {
             throw SubmissionError("后台未确认首条消息")
         }

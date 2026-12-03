@@ -23,7 +23,7 @@ import Foundation
                 do {
                     try DesktopQuickSession.deliver(&job, executable: executable, environment: environment) { saved in
                         try checkpoint(saved)
-                        if saved.desktopDelivery == .prepared, saved.lastSend == nil, let id = saved.threadID {
+                        if saved.lastSend == nil, let id = saved.threadID {
                             print("Prepared desktop thread \(id)")
                             fflush(stdout)
                         }

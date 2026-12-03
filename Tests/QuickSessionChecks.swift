@@ -65,6 +65,94 @@ private func pendingJobResumesAfterRelaunch() async throws {
     try await eventually { !FileManager.default.fileExists(atPath: file.path) }
 }
 
+private func resumedFirstTurnUsesProjectSettings(cli: String, desktopRunning: Bool) async throws {
+    let home = try testDirectory()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let project = home.appendingPathComponent("project")
+    let configFolder = project.appendingPathComponent(".codex")
+    try FileManager.default.createDirectory(at: configFolder, withIntermediateDirectories: true)
+    let baseConfig = """
+    model = "gpt-6.2-sol"
+    model_reasoning_effort = "low"
+    model_provider = "offline"
+    [model_providers.offline]
+    name = "offline"
+    base_url = "http://127.0.0.1:1/v1"
+    wire_api = "responses"
+    request_max_retries = 0
+    stream_max_retries = 0
+    [projects."\(project.path)"]
+    trust_level = "trusted"
+    """
+    try baseConfig.write(to: home.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+    try """
+    model = "gpt-6.2-astra"
+    model_reasoning_effort = "xhigh"
+    """.write(to: configFolder.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+    var environment = ProcessInfo.processInfo.environment
+    environment["CODEX_HOME"] = home.path
+    func connect() throws -> AppServerConnection {
+        try AppServerConnection(executable: URL(fileURLWithPath: cli), environment: environment, sharedDaemon: false,
+                                experimentalAPI: true)
+    }
+    var job = QuickSubmission(id: UUID(), directory: project.path, prompt: "test")
+    let server = try connect()
+    defer { server.close() }
+    let receiver = try connect()
+    defer { receiver.close() }
+    if desktopRunning {
+        func deliver() throws {
+            try DesktopQuickSession.deliver(&job, server: server, desktopRunning: true, creator: connect,
+                                           wake: { _ in true }, checkpoint: { _ in })
+        }
+        do {
+            try deliver()
+            throw SubmissionError("Desktop pickup was not requested")
+        } catch is AwaitingDesktopPickup {}
+        // A delayed pickup must leave the original input queued and the thread writable.
+        do {
+            try deliver()
+            throw SubmissionError("The background service took over a delayed desktop turn")
+        } catch let error as SubmissionError where error.message == "正在等待桌面端接收首条消息" {}
+        guard let id = job.threadID else { throw SubmissionError("Missing queued thread ID") }
+        let page = try server.request("thread/queue/list", ["threadId": id])
+        guard let items = page["data"] as? [[String: Any]], items.count == 1,
+              items[0]["clientUserMessageId"] as? String == job.id.uuidString.lowercased() else {
+            throw SubmissionError("Expected exactly one queued user message")
+        }
+        _ = try receiver.request("thread/resume", ["threadId": id, "excludeTurns": true])
+    } else {
+        do {
+            let creator = try connect()
+            defer { creator.close(waitForExit: true) }
+            let response = try creator.request("thread/start", ["cwd": project.path, "threadSource": "user"])
+            guard let thread = response["thread"] as? [String: Any], let id = thread["id"] as? String else {
+                throw SubmissionError("Missing thread ID")
+            }
+            _ = try creator.request("thread/name/set", ["threadId": id, "name": job.prompt])
+            job.threadID = id
+        }
+        try receiver.submit(&job) { _ in }
+    }
+    guard let id = job.threadID else { throw SubmissionError("Missing thread ID") }
+    let result = try receiver.request("thread/read", ["threadId": id])
+    guard let thread = result["thread"] as? [String: Any], let path = thread["path"] as? String else {
+        throw SubmissionError("Missing rollout path")
+    }
+    try await eventually {
+        for line in try String(contentsOfFile: path, encoding: .utf8).split(separator: "\n") {
+            guard let event = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  event["type"] as? String == "turn_context", let turn = event["payload"] as? [String: Any] else { continue }
+            guard turn["model"] as? String == "gpt-6.2-astra", turn["effort"] as? String == "xhigh" else {
+                throw SubmissionError("The first turn lost the project model or reasoning effort")
+            }
+            return true
+        }
+        return false
+    }
+    print("Verified the resumed first turn used the project model and xhigh effort")
+}
+
 // Explicit opt-in: this test sends one short message to the local account.
 private func realSessionSurvivesDisconnectAndReconciliation(cli: String) throws {
     let env = ProcessInfo.processInfo.environment
@@ -117,6 +205,10 @@ private func realSessionSurvivesDisconnectAndReconciliation(cli: String) throws 
             try await queueRestoresCheckpointAndRetriesWithoutBlockingSubmit()
             try await pendingJobResumesAfterRelaunch()
             print("Queue and recovery checks passed")
+            if let cli = ProcessInfo.processInfo.environment["QUICK_SESSION_CONFIG_TEST_CLI"] {
+                try await resumedFirstTurnUsesProjectSettings(cli: cli, desktopRunning: false)
+                try await resumedFirstTurnUsesProjectSettings(cli: cli, desktopRunning: true)
+            }
             if let cli = ProcessInfo.processInfo.environment["QUICK_SESSION_SMOKE_CLI"] {
                 try realSessionSurvivesDisconnectAndReconciliation(cli: cli)
             }
