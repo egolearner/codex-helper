@@ -1,0 +1,31 @@
+name: Publish macOS DMG
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  release:
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check release version
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag must match the application version v$version"
+            exit 1
+          fi
+      - name: Build and verify universal DMG
+        run: zsh package-dmg.sh
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/CodexUsageBar-${GITHUB_REF_NAME#v}-universal.dmg" \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
+            --notes '适用于 macOS 13 及以上的 Apple 芯片和 Intel Mac。打开 DMG，将「Codex 用量」拖入「应用程序」。应用使用临时签名，未经 Apple 公证。'

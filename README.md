@@ -40,10 +40,16 @@
 
 ## 构建
 
+可从 [GitHub Releases](https://github.com/egolearner/codex-helper/releases/latest) 下载适用于 Apple 芯片和 Intel Mac 的 DMG。打开镜像后，将「Codex 用量」拖入「应用程序」。发布包使用临时签名，未经 Apple 公证。
+
 ```bash
 zsh build.sh
 ```
 
 生成的应用位于 `dist/Codex 用量.app`。
 
-首次运行时，如果 macOS 阻止打开，可在 Finder 中右键应用并选择“打开”。
+首次运行时，如果 macOS 阻止打开且你信任下载来源，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+
+## 发布
+
+运行 `zsh package-dmg.sh` 可在 `dist/` 下生成并校验通用 DMG。正式发布时，更新 `Resources/Info.plist` 中的版本号和构建号，提交后推送与版本号对应的标签（例如 `v1.8.0`）。GitHub Actions 会从标签构建 DMG 并上传至新建的 Release。
